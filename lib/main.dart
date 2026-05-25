@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_saver/file_saver.dart';
@@ -160,10 +161,13 @@ class _DownloaderHomePageState extends State<DownloaderHomePage> {
   ExportType _selectedExportType = ExportType.videoWithAudio;
   SaveMode _selectedSaveMode = SaveMode.defaultLocation;
   bool _isFetching = false;
+  bool _isSearching = false;
   bool _isDownloading = false;
   double _progress = 0;
   String? _statusMessage;
+  String? _searchError;
   String? _errorMessage;
+  List<SearchResult> _searchResults = [];
 
   @override
   void dispose() {
@@ -175,18 +179,26 @@ class _DownloaderHomePageState extends State<DownloaderHomePage> {
     final input = _urlController.text.trim();
     if (input.isEmpty) {
       setState(() {
-        _errorMessage = '請先貼上 YouTube 影片網址。';
+        _errorMessage = '請先輸入影片網址或搜尋關鍵字。';
         _statusMessage = null;
+        _searchResults = [];
       });
+      return;
+    }
+
+    if (!_isYouTubeLink(input)) {
+      await _searchYoutube(input);
       return;
     }
 
     setState(() {
       _isFetching = true;
       _errorMessage = null;
+      _searchError = null;
       _statusMessage = '正在取得影片資訊與下載選項...';
       _info = null;
       _selectedFormat = null;
+      _searchResults = [];
       _progress = 0;
     });
 
@@ -230,6 +242,165 @@ class _DownloaderHomePageState extends State<DownloaderHomePage> {
         });
       }
     }
+  }
+
+  bool _isYouTubeLink(String input) {
+    final uri = Uri.tryParse(input);
+    if (uri == null) {
+      return false;
+    }
+    final host = uri.host.toLowerCase();
+    if (host.contains('youtube.com') || host.contains('youtu.be')) {
+      return true;
+    }
+    final path = uri.path.toLowerCase();
+    return path.contains('/watch') || path.contains('/shorts');
+  }
+
+  Future<void> _searchYoutube(String query) async {
+    setState(() {
+      _isSearching = true;
+      _searchError = null;
+      _statusMessage = '正在搜尋 YouTube...';
+      _searchResults = [];
+      _info = null;
+      _selectedFormat = null;
+      _progress = 0;
+      _errorMessage = null;
+    });
+
+    try {
+      final uri = Uri.https('www.youtube.com', '/results', {'search_query': query});
+      final response = await http.get(
+        uri,
+        headers: {
+          'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          'Accept-Language': 'en-US,en;q=0.9',
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        },
+      );
+      if (response.statusCode != 200) {
+        throw Exception('搜尋失敗：HTTP ${response.statusCode}');
+      }
+
+      final results = _parseYoutubeSearchResults(response.body);
+      if (results.isEmpty) {
+        throw Exception('未找到搜尋結果。');
+      }
+
+      if (!mounted) return;
+      setState(() {
+        _searchResults = results;
+        _statusMessage = '搜尋完成，點擊結果可直接載入預覽。';
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _searchError = error.toString().replaceFirst('Exception: ', '');
+        _statusMessage = null;
+      });
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isSearching = false;
+        });
+      }
+    }
+  }
+
+  List<SearchResult> _parseYoutubeSearchResults(String body) {
+    final marker = 'ytInitialData = ';
+    final start = body.indexOf(marker);
+    if (start < 0) {
+      return [];
+    }
+
+    int index = start + marker.length;
+    int depth = 0;
+    bool inString = false;
+    String stringQuote = '';
+    bool escaping = false;
+    final buffer = StringBuffer();
+
+    while (index < body.length) {
+      final char = body[index];
+      buffer.write(char);
+      if (inString) {
+        if (escaping) {
+          escaping = false;
+        } else if (char == '\\') {
+          escaping = true;
+        } else if (char == stringQuote) {
+          inString = false;
+        }
+      } else {
+        if (char == '"' || char == "'") {
+          inString = true;
+          stringQuote = char;
+        } else if (char == '{') {
+          depth += 1;
+        } else if (char == '}') {
+          depth -= 1;
+          if (depth == 0) {
+            break;
+          }
+        }
+      }
+      index += 1;
+    }
+
+    final jsonText = buffer.toString();
+    final decoded = jsonDecode(jsonText);
+    final videoRenderers = <Map<String, dynamic>>[];
+    _collectVideoRenderers(decoded, videoRenderers);
+
+    return videoRenderers.map((renderer) {
+      final videoId = renderer['videoId'] as String?;
+      final titleRuns = renderer['title']?['runs'] as List<dynamic>?;
+      final title = titleRuns != null && titleRuns.isNotEmpty
+          ? titleRuns.first['text'] as String? ?? ''
+          : '';
+      final thumbnailList = renderer['thumbnail']?['thumbnails'] as List<dynamic>?;
+      final thumbnail = thumbnailList != null && thumbnailList.isNotEmpty
+          ? thumbnailList.last['url'] as String? ?? ''
+          : '';
+      final ownerRuns = renderer['ownerText']?['runs'] as List<dynamic>?;
+      final channel = ownerRuns != null && ownerRuns.isNotEmpty
+          ? ownerRuns.first['text'] as String? ?? ''
+          : '';
+      return SearchResult(
+        videoId: videoId ?? '',
+        title: title,
+        thumbnailUrl: thumbnail,
+        channel: channel,
+      );
+    }).where((item) => item.videoId.isNotEmpty).toList();
+  }
+
+  void _collectVideoRenderers(dynamic node, List<Map<String, dynamic>> results) {
+    if (node is Map<String, dynamic>) {
+      if (node.containsKey('videoRenderer')) {
+        final renderer = node['videoRenderer'];
+        if (renderer is Map<String, dynamic>) {
+          results.add(renderer);
+        }
+      }
+      for (final value in node.values) {
+        _collectVideoRenderers(value, results);
+      }
+    } else if (node is List) {
+      for (final value in node) {
+        _collectVideoRenderers(value, results);
+      }
+    }
+  }
+
+  void _selectSearchResult(SearchResult result) {
+    _urlController.text = 'https://www.youtube.com/watch?v=${result.videoId}';
+    _searchResults = [];
+    _searchError = null;
+    _loadPreview();
   }
 
   Future<void> _downloadSelectedFormat() async {
@@ -604,10 +775,11 @@ class _DownloaderHomePageState extends State<DownloaderHomePage> {
           const SizedBox(height: 12),
           TextField(
             controller: _urlController,
+            onChanged: (_) => setState(() {}),
             decoration: InputDecoration(
               filled: true,
               fillColor: Colors.white,
-              hintText: '例如 https://youtube.com/watch?v=...',
+              hintText: '輸入網址或關鍵字搜尋 (例如：貓咪, KTV 歌曲)',
               errorText: _errorMessage,
               border: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(18),
@@ -627,12 +799,62 @@ class _DownloaderHomePageState extends State<DownloaderHomePage> {
                     foregroundColor: Colors.white,
                     padding: const EdgeInsets.symmetric(vertical: 18),
                   ),
-                  child: Text(_isFetching ? '讀取中...' : '載入預覽'),
+                  child: Text(_isFetching
+                      ? '讀取中...'
+                      : _isYouTubeLink(_urlController.text.trim())
+                          ? '載入預覽'
+                          : '搜尋影片'),
                 ),
               ),
             ],
           ),
-          if (_statusMessage != null) ...[
+          if (_isSearching) ...[
+            const SizedBox(height: 12),
+            Text(
+              '搜尋中，請稍候...',
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    color: _accent,
+                    fontWeight: FontWeight.w600,
+                  ),
+            ),
+          ],
+          if (_searchError != null) ...[
+            const SizedBox(height: 12),
+            Text(
+              _searchError!,
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    color: Colors.redAccent,
+                    fontWeight: FontWeight.w600,
+                  ),
+            ),
+          ],
+          if (_searchResults.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            Text(
+              '搜尋結果',
+              style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                    color: _ink,
+                    fontWeight: FontWeight.w700,
+                  ),
+            ),
+            const SizedBox(height: 10),
+            for (final result in _searchResults) ...[
+              ListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 0),
+                leading: result.thumbnailUrl.isNotEmpty
+                    ? Image.network(
+                        result.thumbnailUrl,
+                        width: 96,
+                        fit: BoxFit.cover,
+                      )
+                    : null,
+                title: Text(result.title),
+                subtitle: Text(result.channel),
+                onTap: () => _selectSearchResult(result),
+              ),
+            ],
+          ],
+          if (_statusMessage != null && _searchResults.isEmpty) ...[
             const SizedBox(height: 12),
             Text(
               _statusMessage!,
@@ -1028,6 +1250,20 @@ class _InfoRow extends StatelessWidget {
       ],
     );
   }
+}
+
+class SearchResult {
+  final String videoId;
+  final String title;
+  final String thumbnailUrl;
+  final String channel;
+
+  SearchResult({
+    required this.videoId,
+    required this.title,
+    required this.thumbnailUrl,
+    required this.channel,
+  });
 }
 
 enum ExportType { videoWithAudio, audioOnly }
