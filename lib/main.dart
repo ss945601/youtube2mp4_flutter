@@ -2,6 +2,8 @@ import 'dart:io';
 
 import 'package:file_saver/file_saver.dart';
 import 'package:flutter/material.dart';
+import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit.dart';
+import 'package:ffmpeg_kit_flutter_new/return_code.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
@@ -208,7 +210,7 @@ class _DownloaderHomePageState extends State<DownloaderHomePage> {
             : ExportType.audioOnly;
         _selectedFormat = _selectedExportType == ExportType.videoWithAudio
             ? info.formats.best
-            : info.formats.bestAudio;
+            : _getDefaultAudioExtractionFormat(info);
         _statusMessage = '預覽完成，請選擇格式與下載方式。';
       });
     } catch (error) {
@@ -232,10 +234,20 @@ class _DownloaderHomePageState extends State<DownloaderHomePage> {
 
   Future<void> _downloadSelectedFormat() async {
     final info = _info;
-    final format = _selectedFormat;
-    if (info == null || format == null) {
+    final isAudioOnly = _selectedExportType == ExportType.audioOnly;
+    if (info == null) {
       setState(() {
-        _errorMessage = '請先取得影片資訊並選擇格式。';
+        _errorMessage = '請先取得影片資訊。';
+      });
+      return;
+    }
+
+    final format = isAudioOnly
+        ? _getDefaultAudioExtractionFormat(info)
+        : _selectedFormat;
+    if (format == null) {
+      setState(() {
+        _errorMessage = '找不到可下載的格式。';
       });
       return;
     }
@@ -249,28 +261,35 @@ class _DownloaderHomePageState extends State<DownloaderHomePage> {
     _downloader.resetCancellation();
 
     final fileName = _sanitizeFileName(info.title);
-    final extension = _extensionForFormat(format);
+    final extension = isAudioOnly ? 'm4a' : _extensionForFormat(format);
     final tempDir = await Directory.systemTemp.createTemp('yt2mp4_');
-    final tempPath = '${tempDir.path}/$fileName.$extension';
+    final tempPath = isAudioOnly
+        ? '${tempDir.path}/$fileName.mp4'
+        : '${tempDir.path}/$fileName.$extension';
+    var downloadedPath = tempPath;
 
     try {
       try {
-        await info.download(
-          format: format,
-          outputPath: tempPath,
-          onProgress: (progress) {
-            if (mounted) {
-              setState(() {
-                _progress = progress;
-              });
-            }
-          },
-        );
+        if (isAudioOnly) {
+          downloadedPath = await _downloadAndExtractAudio(info, format, tempPath);
+        } else {
+          await info.download(
+            format: format,
+            outputPath: tempPath,
+            onProgress: (progress) {
+              if (mounted) {
+                setState(() {
+                  _progress = progress;
+                });
+              }
+            },
+          );
+        }
       } on HttpException catch (error) {
         if (error.message.contains('403')) {
-          final refreshed = await _retryDownloadWithRefreshedInfo(format, tempPath);
-          if (refreshed) {
-            // download succeeded in retry path.
+          final refreshedPath = await _retryDownloadWithRefreshedInfo(format, tempPath);
+          if (refreshedPath != null) {
+            downloadedPath = refreshedPath;
           } else {
             rethrow;
           }
@@ -281,21 +300,22 @@ class _DownloaderHomePageState extends State<DownloaderHomePage> {
 
       String savePath;
       if (_selectedSaveMode == SaveMode.chooseLocation) {
-        final bytes = await File(tempPath).readAsBytes();
+        final bytes = await File(downloadedPath).readAsBytes();
         final path = await FileSaver.instance.saveAs(
           name: fileName,
           bytes: bytes,
           fileExtension: extension,
           mimeType: MimeType.other,
         );
-        if (path == null) {
-          throw Exception('下載已取消');
+        if (path == null || path.isEmpty) {
+          _resetDownloadState('已取消存放位置選擇');
+          return;
         }
         savePath = path;
       } else {
         final downloadsPath = await _getDownloadsDirectory();
         savePath = '$downloadsPath/$fileName.$extension';
-        await File(tempPath).rename(savePath);
+        await File(downloadedPath).rename(savePath);
       }
 
       if (!mounted) {
@@ -309,20 +329,29 @@ class _DownloaderHomePageState extends State<DownloaderHomePage> {
 
       await _showDownloadSuccessDialog(savePath, info.title, format);
     } on DownloadCancelledException {
-      if (!mounted) {
-        return;
-      }
-      setState(() {
-        _statusMessage = '下載已取消';
-      });
+      _resetDownloadState('下載已取消');
     } catch (error) {
       if (!mounted) {
         return;
       }
-      setState(() {
-        _errorMessage = error.toString().replaceFirst('Exception: ', '');
-        _statusMessage = null;
-      });
+
+      var message = error.toString().replaceFirst('Exception: ', '');
+      if (!isAudioOnly &&
+          _selectedExportType == ExportType.videoWithAudio &&
+          _audioExtractionFormats(info).isNotEmpty) {
+        message = '影片下載失敗，請改用 360p 下載或切換至音訊模式。';
+        await _showErrorDialog('下載失敗', message);
+        if (mounted) {
+          setState(() {
+            _statusMessage = null;
+          });
+        }
+      } else {
+        setState(() {
+          _errorMessage = message;
+          _statusMessage = null;
+        });
+      }
     } finally {
       if (await tempDir.exists()) {
         await tempDir.delete(recursive: true);
@@ -336,15 +365,23 @@ class _DownloaderHomePageState extends State<DownloaderHomePage> {
     }
   }
 
+  void _resetDownloadState([String? statusMessage]) {
+    if (!mounted) return;
+    setState(() {
+      _isDownloading = false;
+      _progress = 0;
+      _errorMessage = null;
+      _statusMessage = statusMessage;
+    });
+  }
+
   void _cancelDownload() {
     if (!_isDownloading) {
       return;
     }
 
     _downloader.cancelActiveDownload();
-    setState(() {
-      _statusMessage = '正在取消下載...';
-    });
+    _resetDownloadState('下載取消中...');
   }
 
   String _sanitizeFileName(String text) {
@@ -368,13 +405,13 @@ class _DownloaderHomePageState extends State<DownloaderHomePage> {
     return directory.path;
   }
 
-  Future<bool> _retryDownloadWithRefreshedInfo(
+  Future<String?> _retryDownloadWithRefreshedInfo(
     DownloadFormat format,
     String tempPath,
   ) async {
     final url = _urlController.text.trim();
     if (url.isEmpty || _info == null) {
-      return false;
+      return null;
     }
 
     final refreshedInfo = await _yt.getInfo(url);
@@ -398,21 +435,25 @@ class _DownloaderHomePageState extends State<DownloaderHomePage> {
     }
 
     if (refreshedFormat == null) {
-      return false;
+      return null;
     }
 
-    await refreshedInfo.download(
-      format: refreshedFormat,
-      outputPath: tempPath,
-      onProgress: (progress) {
-        if (mounted) {
-          setState(() {
-            _progress = progress;
-          });
-        }
-      },
-    );
-    return true;
+    if (_selectedExportType == ExportType.audioOnly) {
+      return _downloadAndExtractAudio(refreshedInfo, refreshedFormat, tempPath);
+    } else {
+      await refreshedInfo.download(
+        format: refreshedFormat,
+        outputPath: tempPath,
+        onProgress: (progress) {
+          if (mounted) {
+            setState(() {
+              _progress = progress;
+            });
+          }
+        },
+      );
+      return tempPath;
+    }
   }
 
   void _updateSelectedFormat(DownloadFormat? format) {
@@ -420,6 +461,70 @@ class _DownloaderHomePageState extends State<DownloaderHomePage> {
     setState(() {
       _selectedFormat = format;
     });
+  }
+
+  List<DownloadFormat> _audioExtractionFormats(VideoInfo info) {
+    final candidates = info.formats.videoWithAudio
+        .where((format) => (format.height ?? 0) <= 360)
+        .toList();
+    if (candidates.isNotEmpty) {
+      return _distinctFormats(candidates);
+    }
+    return _distinctFormats(info.formats.videoWithAudio);
+  }
+
+  List<DownloadFormat> _distinctFormats(List<DownloadFormat> formats) {
+    final seen = <Object>{};
+    final unique = <DownloadFormat>[];
+    for (final format in formats) {
+      final key = format.itag ?? format.url;
+      if (seen.add(key)) {
+        unique.add(format);
+      }
+    }
+    return unique;
+  }
+
+  DownloadFormat? _getDefaultAudioExtractionFormat(VideoInfo info) {
+    final candidates = _audioExtractionFormats(info);
+    return candidates.isNotEmpty ? candidates.first : null;
+  }
+
+  Future<String> _downloadAndExtractAudio(
+    VideoInfo info,
+    DownloadFormat format,
+    String outputVideoPath,
+  ) async {
+    await info.download(
+      format: format,
+      outputPath: outputVideoPath,
+      onProgress: (progress) {
+        if (mounted) {
+          setState(() {
+            _progress = progress * 0.7;
+          });
+        }
+      },
+    );
+
+    final outputAudioPath = outputVideoPath.replaceAll(RegExp(r'\.[^.]+$'), '.m4a');
+    final session = await FFmpegKit.execute(
+      '-y -i "$outputVideoPath" -vn -c:a aac -b:a 128k "$outputAudioPath"',
+    );
+    final returnCode = await session.getReturnCode();
+    final success = ReturnCode.isSuccess(returnCode);
+    if (!success) {
+      final logs = await session.getAllLogsAsString();
+      throw Exception('音訊抽離失敗: $logs');
+    }
+
+    final extractedFile = File(outputAudioPath);
+    if (!await extractedFile.exists()) {
+      throw Exception('音訊抽離後檔案不存在');
+    }
+
+    await File(outputVideoPath).delete();
+    return outputAudioPath;
   }
 
   @override
@@ -594,7 +699,9 @@ class _DownloaderHomePageState extends State<DownloaderHomePage> {
     final info = _info;
     final formats = _selectedExportType == ExportType.videoWithAudio
         ? info?.formats.videoWithAudio ?? []
-        : info?.formats.audioOnly ?? [];
+        : info == null
+            ? []
+            : _audioExtractionFormats(info);
     return _Panel(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -636,36 +743,60 @@ class _DownloaderHomePageState extends State<DownloaderHomePage> {
                         _selectedExportType = selection.first;
                         _selectedFormat = _selectedExportType == ExportType.videoWithAudio
                             ? info.formats.best
-                            : info.formats.bestAudio;
+                            : _getDefaultAudioExtractionFormat(info);
                       });
                     },
             ),
             const SizedBox(height: 18),
             if (_selectedExportType == ExportType.videoWithAudio)
               _buildQualityQuickSelect(info),
-            DropdownButtonFormField<DownloadFormat>(
-              value: _selectedFormat,
-              items: formats
-                  .map(
-                    (format) => DropdownMenuItem(
-                      value: format,
-                      child: Text(_formatLabel(format)),
+            if (_selectedExportType == ExportType.audioOnly) ...[
+              const SizedBox(height: 12),
+              Text(
+                '音訊模式將下載',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: _muted,
+                      height: 1.45,
                     ),
-                  )
-                  .toList(),
-              onChanged: _isDownloading ? null : _updateSelectedFormat,
-              decoration: InputDecoration(
-                labelText: _selectedExportType == ExportType.videoWithAudio
-                    ? '選擇影音品質'
-                    : '選擇音訊品質',
-                filled: true,
-                fillColor: Colors.white,
-                border: OutlineInputBorder(
+              ),
+            ],
+            if (_selectedExportType == ExportType.videoWithAudio)
+              DropdownButtonFormField<DownloadFormat>(
+                value: _selectedFormat,
+                items: formats
+                    .map(
+                      (format) => DropdownMenuItem<DownloadFormat>(
+                        value: format,
+                        child: Text(_formatLabel(format)),
+                      ),
+                    )
+                    .toList(),
+                onChanged: _isDownloading ? null : _updateSelectedFormat,
+                decoration: InputDecoration(
+                  labelText: '選擇影音品質',
+                  filled: true,
+                  fillColor: Colors.white,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(18),
+                    borderSide: BorderSide.none,
+                  ),
+                ),
+              )
+            else
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 16),
+                decoration: BoxDecoration(
+                  color: Colors.white,
                   borderRadius: BorderRadius.circular(18),
-                  borderSide: BorderSide.none,
+                ),
+                child: Text(
+                  'm4a格式',
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        color: _ink,
+                        fontWeight: FontWeight.w600,
+                      ),
                 ),
               ),
-            ),
             const SizedBox(height: 18),
             SegmentedButton<SaveMode>(
               segments: const [
@@ -804,6 +935,24 @@ class _DownloaderHomePageState extends State<DownloaderHomePage> {
     return [typeLabel, videoLabel ?? audioLabel, mime]
         .where((part) => part != null && part.isNotEmpty)
         .join(' • ');
+  }
+
+  Future<void> _showErrorDialog(String title, String message) {
+    return showDialog<void>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          title: Text(title),
+          content: Text(message),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('確定'),
+            ),
+          ],
+        );
+      },
+    );
   }
 
   Future<void> _showDownloadSuccessDialog(
