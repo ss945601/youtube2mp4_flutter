@@ -747,14 +747,6 @@ class _DownloaderHomePageState extends State<DownloaderHomePage> {
                   fontWeight: FontWeight.w800,
                 ),
           ),
-          const SizedBox(height: 12),
-          Text(
-            '使用 yt_downloader 取得 YouTube 影片與音訊格式，一鍵下載並顯示進度。',
-            style: Theme.of(context).textTheme.bodyLarge?.copyWith(
-                  color: _muted,
-                  height: 1.6,
-                ),
-          ),
         ],
       ),
     );
